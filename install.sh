@@ -31,7 +31,8 @@ fi
     faster-whisper sounddevice numpy \
     anthropic json5 psutil \
     kivy \
-    piper-tts
+    piper-tts \
+    feedparser beautifulsoup4 paho-mqtt pyyaml
 ok "Python deps OK"
 
 # ---------- 3. Fix av/faster-whisper ----------
@@ -125,6 +126,10 @@ cat <<EOF
 ║   2. Rode:  ./bin/voice-gui                                  ║
 ║      Ou procure "J.A.R.V.I.S" no menu de aplicativos         ║
 ║   3. Atalhos: F2 = ditar, Shift+F2 = perguntar               ║
+║   4. (Opcional) descubra seu homelab:                        ║
+║      ./bin/jarvis-discover                                   ║
+║      mv homelab/inventory.suggested.yaml \\                  ║
+║         homelab/inventory.yaml                               ║
 ║                                                              ║
 ╚══════════════════════════════════════════════════════════════╝
 

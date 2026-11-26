@@ -57,5 +57,12 @@ config.toml
 config.local.toml
 *.local.toml
 
+# Memória pessoal (fatos salvos pelo usuário)
+memory.jsonl
+
+# Inventário do homelab do usuário (IPs, nomes de serviço)
+homelab/inventory.yaml
+homelab/inventory.suggested.yaml
+
 # .desktop pessoal (contém path absoluto do usuário)
 *.desktop

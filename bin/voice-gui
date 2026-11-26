@@ -117,7 +117,11 @@ class RecordingJob:
                 self.app.transcript_user(text)
                 self.app.set_state(STATE_THINKING)
                 try:
-                    answer = ask_llm(text, cfg)
+                    answer = ask_llm(
+                        text, cfg,
+                        on_tool_start=self.app.on_tool_start,
+                        on_tool_end=self.app.on_tool_end,
+                    )
                 except Exception as e:
                     self.app.transcript_system(f"LLM erro: {e}")
                     self.app.set_state(STATE_ERROR, f"LLM: {e}")
@@ -170,6 +174,40 @@ class JarvisApp(App):
 
     def transcript_system(self, text: str):
         Clock.schedule_once(lambda dt: self.transcript.add_system(text), 0)
+
+    # ---------- tool call callbacks (chamado em thread do LLM) ----------
+    def on_tool_start(self, name: str, args: dict):
+        def apply(dt):
+            # Chip pulsante
+            try:
+                self.chip_tool.label = f"⚙ {name.upper()[:20]}"
+                self.chip_tool.active = True
+            except Exception:
+                pass
+            # Linha no transcript
+            args_short = ""
+            if args:
+                try:
+                    args_short = " " + ", ".join(
+                        f"{k}={str(v)[:30]}" for k, v in args.items()
+                    )[:80]
+                except Exception:
+                    args_short = ""
+            self.transcript.add_system(f"⚙ {name}{args_short}")
+        Clock.schedule_once(apply, 0)
+
+    def on_tool_end(self, name: str, result: dict):
+        def apply(dt):
+            from tools.runner import summarize_for_ui
+            summary = summarize_for_ui(result)
+            self.transcript.add_system(summary)
+            try:
+                # desliga chip, mas espera um pouco pra visual ficar visível
+                self.chip_tool.active = False
+                self.chip_tool.label = "IDLE"
+            except Exception:
+                pass
+        Clock.schedule_once(apply, 0)
 
     def get_transcriber(self) -> Transcriber:
         with self._transcriber_lock:
@@ -260,6 +298,26 @@ class JarvisApp(App):
         }
         st = mapping.get(state, STATE_IDLE)
         self.set_state(st)
+
+    # ---------- homelab rescan ----------
+    def action_rescan_homelab(self, *_):
+        import subprocess as sp
+        def run():
+            self.transcript_system("🔍 jarvis-discover rodando…")
+            try:
+                out = sp.check_output(
+                    [sys.executable, str(PROJECT / "bin" / "jarvis-discover")],
+                    stderr=sp.STDOUT, timeout=120,
+                ).decode(errors="replace")
+                self.transcript_system(out.strip().split("\n")[-3])
+                self.transcript_system(
+                    "✓ homelab/inventory.suggested.yaml gerado. "
+                    "Revise e mv para inventory.yaml."
+                )
+                notify("🔍 Discover", "Novo inventário sugerido disponível.")
+            except Exception as e:
+                self.transcript_system(f"✗ discover falhou: {e}")
+        threading.Thread(target=run, daemon=True).start()
 
     # ---------- chips ----------
     def _toggle_tts(self, value: bool):
@@ -381,6 +439,19 @@ class JarvisApp(App):
             active=True, read_only=True,
         )
         chip_row.add_widget(self.chip_llm)
+        # TOOL ativo (pisca durante tool call)
+        self.chip_tool = StatusChip(
+            label="IDLE",
+            active=False, read_only=True,
+        )
+        chip_row.add_widget(self.chip_tool)
+        # RESCAN (clicável)
+        self.chip_rescan = StatusChip(
+            label="RESCAN",
+            active=False,
+            on_toggle=lambda v: self.action_rescan_homelab(),
+        )
+        chip_row.add_widget(self.chip_rescan)
         # spacer
         chip_row.add_widget(Widget(size_hint=(1, 1)))
         content.add_widget(chip_row)

@@ -1,0 +1,75 @@
+# J.A.R.V.I.S homelab inventory (EXAMPLE)
+# Copy to inventory.yaml and edit with YOUR services.
+# NOTE: inventory.yaml is gitignored — safe to put internal IPs/names here.
+# NEVER put passwords, tokens, API keys here. Those stay in env vars.
+
+sites:
+  home:
+    description: "Primary home location"
+  vps:
+    description: "External server"
+
+# Services Jarvis will know about and can health-check / query.
+services:
+  prometheus:
+    site: home
+    url: "http://127.0.0.1:9090"
+    health_path: "/-/healthy"
+    kind: monitoring
+
+  grafana:
+    site: home
+    url: "http://127.0.0.1:3000"
+    health_path: "/api/health"
+    kind: monitoring
+
+  frigate-main:
+    site: home
+    url: "http://<tailscale-ip>:5000"       # fill in
+    kind: cctv
+    cameras_known: []                       # ex: ["entrada", "sala"]
+    api_type: frigate
+
+  k3s-cluster:
+    site: home
+    kubeconfig: "~/.kube/config"
+    nodes_expected: []                      # ex: ["node-1", "node-2"]
+    kind: orchestrator
+
+  mqtt:
+    site: home
+    host: "localhost"
+    port: 1883
+    topics_watch: ["frigate/#", "home/#"]
+    kind: messaging
+
+# Hosts Jarvis watches on tailnet.
+hosts: []
+# Example:
+# - name: server1
+#   tailscale_ip: "100.x.x.x"
+#   role: "Main homelab server"
+#   expected_status: online
+# - name: vps
+#   tailscale_ip: "100.y.y.y"
+#   role: "External VPS"
+#   expected_status: online
+
+# Composite routines Jarvis can run on demand.
+routines:
+  morning_briefing:
+    description: "Morning report: network, services, camera events, weather"
+    hint: |
+      Call tailscale_status, check_services_up, frigate_events(after_hours=12),
+      and weather. Synthesize a 3-sentence brief in Portuguese.
+
+  security_check:
+    description: "Security sweep: unknown hosts, expiring certs, down services"
+    hint: |
+      Call network_hosts, check_services_up, and check_ssl_cert for each
+      public domain. Flag anything suspicious.
+
+  cluster_status:
+    description: "Kubernetes/k3s cluster health check"
+    hint: |
+      Call k8s_nodes and k8s_pods(only_bad=true). Report node/pod issues.

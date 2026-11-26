@@ -29,6 +29,11 @@ CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.toml"
 LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
+# Adiciona o root do projeto ao path pra importar `tools.*` e `homelab.*`
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -488,21 +493,53 @@ def _resolve_llm_creds(llm: dict, provider_name: str) -> tuple[str, str]:
     return api_key, base_url
 
 
-def ask_llm(prompt: str, cfg: dict, history: list | None = None) -> str:
+def ask_llm(prompt: str, cfg: dict, history: list | None = None,
+            tools_enabled: bool | None = None,
+            on_tool_start=None, on_tool_end=None,
+            extra_system: str = "") -> str:
     """
     history: lista de dicts [{'role': 'user'|'assistant', 'content': str}, ...]
-    Providers suportados:
-      - "openai"         : OpenAI API padrão
-      - "openai_azure"   : Azure OpenAI (chat/completions)
-      - "anthropic"      : Anthropic API padrão
-      - "anthropic_azure": Azure Anthropic (SDK Anthropic com base_url)
+    tools_enabled: None = usa cfg[tools][enabled]
+    on_tool_start(name, args), on_tool_end(name, result_dict): callbacks pra GUI
+    extra_system: texto extra pra adicionar ao system prompt (ex.: contexto do homelab)
     """
     llm = cfg["llm"]
     provider = llm["provider"]
     history = history or []
     api_key, base_url = _resolve_llm_creds(llm, provider)
 
-    # --------- Anthropic (ambos) ---------
+    # Tools?
+    if tools_enabled is None:
+        tools_enabled = cfg.get("tools", {}).get("enabled", False)
+    tool_specs = []
+    if tools_enabled:
+        try:
+            from tools import registry as _tr, runner as _trn  # type: ignore
+            _tr.load_all()
+            tool_specs = _tr.to_openai_tools()
+        except Exception as e:
+            log(f"Tools disabled (import erro): {e}")
+            tools_enabled = False
+
+    system_prompt = llm["system_prompt"]
+
+    # Auto-inject briefing do homelab se habilitado e disponível
+    if tools_enabled and cfg.get("tools", {}).get("inject_homelab_context", True):
+        try:
+            from homelab.context_builder import build_briefing, build_routines_hint  # type: ignore
+            briefing = build_briefing()
+            if briefing:
+                system_prompt += "\n\n" + briefing
+            routines = build_routines_hint()
+            if routines:
+                system_prompt += "\n\n" + routines
+        except Exception as e:
+            log(f"context_builder skip: {e}")
+
+    if extra_system:
+        system_prompt = system_prompt + "\n\n" + extra_system
+
+    # --------- Anthropic (ambos) — por enquanto SEM tools ---------
     if provider.startswith("anthropic"):
         from anthropic import Anthropic
         kwargs = {"api_key": api_key}
@@ -513,45 +550,87 @@ def ask_llm(prompt: str, cfg: dict, history: list | None = None) -> str:
         resp = client.messages.create(
             model=llm["model"],
             max_tokens=int(llm.get("max_tokens", 400)),
-            system=llm["system_prompt"],
+            system=system_prompt,
             messages=msgs,
         )
         parts = [b.text for b in resp.content if getattr(b, "type", "") == "text"]
         return "\n".join(parts).strip()
 
-    # --------- OpenAI / Azure OpenAI ---------
+    # --------- OpenAI / Azure OpenAI (com suporte a tools) ---------
     elif provider.startswith("openai"):
         import urllib.request
         import urllib.error
         if not base_url:
             base_url = "https://api.openai.com/v1"
         url = base_url.rstrip("/") + "/chat/completions"
-        msgs = [{"role": "system", "content": llm["system_prompt"]}]
+        msgs: list[dict] = [{"role": "system", "content": system_prompt}]
         msgs.extend(history)
         msgs.append({"role": "user", "content": prompt})
-        payload = {
-            "model": llm["model"],
-            "messages": msgs,
-        }
-        # Azure modelos novos exigem max_completion_tokens; OpenAI padrão aceita max_tokens.
-        if provider == "openai_azure":
-            payload["max_completion_tokens"] = int(llm.get("max_tokens", 400))
-        else:
-            payload["max_tokens"] = int(llm.get("max_tokens", 400))
-        body = json.dumps(payload).encode("utf-8")
+
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
         }
         if provider == "openai_azure":
             headers["api-key"] = api_key
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:500]}")
-        return data["choices"][0]["message"]["content"].strip()
+
+        max_steps = int(cfg.get("tools", {}).get("max_steps", 5))
+        from tools import runner as _trn  # type: ignore
+
+        for step in range(max_steps + 1):
+            payload = {
+                "model": llm["model"],
+                "messages": msgs,
+            }
+            if provider == "openai_azure":
+                payload["max_completion_tokens"] = int(llm.get("max_tokens", 400))
+            else:
+                payload["max_tokens"] = int(llm.get("max_tokens", 400))
+            if tools_enabled and tool_specs and step < max_steps:
+                payload["tools"] = tool_specs
+                payload["tool_choice"] = "auto"
+
+            body = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    data = json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')[:500]}")
+
+            choice = data["choices"][0]
+            msg = choice["message"]
+            finish = choice.get("finish_reason")
+
+            # Caso 1: LLM pediu tool calls
+            if finish == "tool_calls" and msg.get("tool_calls"):
+                msgs.append({
+                    "role": "assistant",
+                    "content": msg.get("content"),
+                    "tool_calls": msg["tool_calls"],
+                })
+                for tc in msg["tool_calls"]:
+                    tc_id = tc["id"]
+                    fn_name = tc["function"]["name"]
+                    try:
+                        fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                    except Exception:
+                        fn_args = {}
+                    result = _trn.run_tool(
+                        fn_name, fn_args, cfg,
+                        on_start=on_tool_start, on_end=on_tool_end,
+                    )
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": _trn.result_to_llm_content(result),
+                    })
+                continue  # próximo step
+
+            # Caso 2: resposta final
+            return (msg.get("content") or "").strip()
+
+        return "[excedido max_steps de tool calls]"
 
     else:
         raise ValueError(f"Provider desconhecido: {provider}")

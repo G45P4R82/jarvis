@@ -10,6 +10,13 @@
 - 💬 **Voice question**: press `Shift+F2`, speak, LLM answers with text + voice.
 - 🌊 **Streaming conversation**: continuous loop (listen → think → speak → listen) with context memory.
 - 🧠 **Adaptive VAD**: calibrates ambient noise each turn, ignores clicks/coughs, responsive hangover.
+- 🛠️ **Tool use (function calling)** — Jarvis calls real tools to answer your questions:
+    - **system** — CPU/RAM/disk, docker ps/logs/restart, log file reader
+    - **network** — nmap ping sweep & port scan, Tailscale status/ping, SSL cert check, HTTP health check
+    - **web** — DuckDuckGo search, URL fetch+extract, RSS news headlines, weather (wttr.in)
+    - **homelab** — Frigate events, Prometheus PromQL, k3s/k8s pods+nodes, MQTT subscribe
+    - **memory** — persistent `remember` / `recall` in a jsonl file
+- 🏠 **Homelab awareness** — `jarvis-discover` scans your tailnet, docker, k3s and compose files and auto-generates an inventory. Jarvis is then primed with context ("you have 50 tailnet hosts, k3s cluster with these nodes, prometheus at X, …") so answers are specific to **your** infra.
 - 🎨 **JARVIS-style GUI** (Kivy) with arc reactor, grid HUD and cyan theme.
 - 🔒 **100% local** STT and TTS — only the LLM call leaves your machine (and you choose which provider).
 - 🎯 **Multi-provider**: OpenAI, Anthropic, Azure OpenAI, Azure Anthropic (via opencode.json reuse).
@@ -94,6 +101,42 @@ Change the shortcut via:
 gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/jarvis-dictate/ binding '<Super>d'
 ```
 
+## Tools & homelab setup
+
+After install, teach Jarvis about **your** homelab:
+
+```bash
+./bin/jarvis-discover
+# scans: tailscale status, docker ps, kubectl get nodes, ~/Homelab/**/docker-compose.yml
+# writes: homelab/inventory.suggested.yaml  (credentials are rejected by regex)
+# review it, then:
+mv homelab/inventory.suggested.yaml homelab/inventory.yaml
+```
+
+`inventory.yaml` is **gitignored**. It contains:
+- Tailnet hosts (name, Tailscale IP, expected online/offline)
+- Known services (prometheus url, grafana url, frigate urls, mqtt, …)
+- Docker containers running locally
+- Routines (composite calls like `morning_briefing`, `security_check`, `cluster_status`)
+
+On every ASK, Jarvis is primed with a compact briefing of your inventory in the system prompt, so it knows what tools make sense to call and can give **specific** answers.
+
+Example interactions once set up:
+
+| You say | What Jarvis does |
+|---|---|
+| "Como tá a rede?" | `tailscale_status` + `network_hosts` + `check_services_up` → "Tailnet: 26/50 online, LAN: 6 hosts, serviços OK." |
+| "Estamos seguros?" | runs `security_check` routine → unknown hosts, down services, cert expiration |
+| "Qual a CPU agora?" | `system_health` → "CPU 23%, RAM 41%, disk 71%." |
+| "Teve movimento no Frigate hoje?" | `frigate_events(after_hours=24)` |
+| "Pods do k3s tão ok?" | `k8s_pods(only_bad=true)` |
+| "Que notícia de tech hoje?" | `news_headlines(feed="hackernews")` |
+| "Lembra que tenho dentista terça" | `remember(fact=…, tags=…)` |
+| "O que eu tinha pra lembrar?" | `recall(query="")` |
+| "Briefing matinal" | `morning_briefing` routine: tailnet + services + camera + weather |
+
+Tool settings live under `[tools.*]` in `config.toml`. Credentials for LLM providers always come from env vars or secrets — never from inventory.
+
 ## Architecture
 
 ```
@@ -133,7 +176,21 @@ jarvis/
 │   ├── voice-dictate       # dictation toggle
 │   ├── voice-ask           # question toggle
 │   ├── voice-stream        # streaming CLI
-│   └── voice-gui           # Kivy GUI (JARVIS theme)
+│   ├── voice-gui           # Kivy GUI (JARVIS theme)
+│   └── jarvis-discover     # auto-discovery of your homelab
+├── tools/
+│   ├── registry.py         # ToolSpec + OpenAI-format tool schemas
+│   ├── runner.py           # timeout + JSON validation + audit log
+│   ├── system.py           # CPU/RAM/docker/logs
+│   ├── network.py          # nmap/tailscale/ssl/http
+│   ├── web.py              # DuckDuckGo/fetch/RSS/weather
+│   ├── homelab.py          # frigate/prometheus/k8s/mqtt
+│   └── memory.py           # remember/recall in memory.jsonl
+├── homelab/
+│   ├── inventory.example.yaml
+│   ├── inventory.yaml      # YOUR homelab (gitignored)
+│   ├── discover.py         # scans tailnet/docker/k3s
+│   └── context_builder.py  # injects briefing into system prompt
 ├── gui/
 │   ├── theme.py            # palette, fonts, state colors
 │   ├── animations.py       # easing, smooth values

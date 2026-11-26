@@ -69,6 +69,48 @@ piper_args = ["-m", "piper"]
 #   pt_BR-edresson-low.onnx    (feminina, qualidade baixa)
 voice_model = "./models/piper/pt_BR-cadu-medium.onnx"
 
+# ================= TOOLS (function calling) =================
+# Quando habilitado, Jarvis pode chamar ferramentas para responder perguntas
+# com dados reais (CPU, docker, tailscale, prometheus, web, etc.)
+# Requer provider com function-calling (OpenAI, Azure OpenAI gpt-4+).
+[tools]
+enabled = true
+max_steps = 5              # iterações máximas de tool-call por pergunta
+default_timeout_s = 15
+
+[tools.system]
+# Allowlist de paths que read_log_file pode ler
+log_allowlist = ["/var/log", "~/Homelab"]
+
+[tools.network]
+# CIDRs considerados internos (network_hosts recusa escanear fora disso)
+internal_cidrs = ["192.168.0.0/16", "10.0.0.0/8", "100.64.0.0/10"]
+
+[tools.web]
+search_engine = "duckduckgo"
+fetch_max_bytes = 500000
+fetch_blocklist = ["localhost", "127.0.0.1", "169.254.", "0.0.0.0"]
+
+[tools.news]
+feeds = [
+    { name = "hackernews", url = "https://hnrss.org/frontpage" },
+    { name = "g1_tech", url = "https://g1.globo.com/rss/g1/tecnologia/" },
+]
+
+[tools.homelab]
+# URLs completas dos Frigates (múltiplos permitidos)
+frigate_urls = []
+# ex: frigate_urls = ["http://100.x.x.x:5000"]
+prometheus_url = "http://127.0.0.1:9090"
+mqtt_broker = "localhost"
+mqtt_port = 1883
+k3s_kubeconfig = "~/.kube/config"
+
+[tools.memory]
+# Arquivo onde ficam os fatos lembrados (uma linha JSON por fato)
+file = "./memory.jsonl"
+
+
 [llm]
 # Provider atualmente suportados:
 #   "openai"         : OpenAI API (requer OPENAI_API_KEY no ambiente ou api_key abaixo)
@@ -91,8 +133,24 @@ model = "gpt-4o-mini"
 # Caminho pro opencode.json que já tem suas chaves/endpoints:
 # opencode_config = "~/.config/opencode/opencode.json"
 
-system_prompt = "Você é um assistente de voz em PT-BR. Seja breve (máximo 3 frases), direto e natural. Sem markdown, sem listas, sem código. Responda como se estivesse falando."
-max_tokens = 400
+system_prompt = """Você é J.A.R.V.I.S, assistente técnico pessoal.
+
+Você tem ferramentas para inspecionar rede, sistema, homelab, web e memória pessoal.
+Use-as SEMPRE que a pergunta exigir dados reais. Nunca invente valores.
+
+Guia rápido:
+- "lembra que..." → remember
+- "o que eu tinha", "você lembra" → recall (sempre antes de dizer "não sei")
+- "CPU/RAM/disk/docker/container/log" → tools system
+- "rede/ping/tailnet/SSL/porta" → tools network
+- "clima/notícia/pesquisa/busca" → tools web
+- "frigate/câmera/pod/k3s/prometheus/mqtt" → tools homelab
+
+Executa o que o usuário pedir diretamente. Não peça confirmação.
+
+Resposta final: curta (até 3 frases), direta, PT-BR, para ser falada em voz alta.
+Nunca liste JSON cru; resuma em linguagem natural."""
+max_tokens = 800
 
 [theme]
 # Paleta da GUI JARVIS: "cyan" (padrão), "amber", "green", "purple"
