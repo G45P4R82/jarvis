@@ -1,0 +1,623 @@
+#!/home/juan/Homelab/voice/.venv/bin/python
+"""
+voice-gui: painel Kivy para controlar o sistema de voz.
+
+- Mostra status (idle / gravando ditado / gravando pergunta / processando).
+- Botões: Ditar, Perguntar, Parar, Falar texto, Testar TTS, Testar LLM.
+- Toggle TTS on/off, troca de modelo Whisper e provider LLM em tempo real.
+- Mostra últimas linhas do log.
+- Detecta se o sistema está "on" (atalhos registrados) e permite ligar/desligar.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+os.environ.setdefault("KIVY_NO_ARGS", "1")
+os.environ.setdefault("KIVY_LOG_LEVEL", "warning")
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+
+from kivy.app import App  # noqa: E402
+from kivy.clock import Clock  # noqa: E402
+from kivy.core.window import Window  # noqa: E402
+from kivy.properties import StringProperty, BooleanProperty  # noqa: E402
+from kivy.uix.boxlayout import BoxLayout  # noqa: E402
+from kivy.uix.button import Button  # noqa: E402
+from kivy.uix.label import Label  # noqa: E402
+from kivy.uix.scrollview import ScrollView  # noqa: E402
+from kivy.uix.spinner import Spinner  # noqa: E402
+from kivy.uix.switch import Switch  # noqa: E402
+from kivy.uix.textinput import TextInput  # noqa: E402
+from kivy.graphics import Color, Ellipse, Rectangle  # noqa: E402
+
+# Imports do nosso core (voice_core.py é symlink pra voice-core.py)
+from voice_core import (  # noqa: E402
+    load_config, Recorder, Transcriber, ask_llm, speak, type_text, log, notify,
+    CONFIG_PATH, LOG_DIR, ToggleSession, StreamingConversation,
+)
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # type: ignore
+
+
+# --------- Estilo ---------
+Window.size = (820, 680)
+Window.clearcolor = (0.08, 0.09, 0.11, 1)
+
+DARK = (0.08, 0.09, 0.11, 1)
+PANEL = (0.14, 0.15, 0.18, 1)
+ACCENT = (0.20, 0.70, 0.95, 1)
+RED = (0.90, 0.25, 0.25, 1)
+GREEN = (0.30, 0.80, 0.40, 1)
+YELLOW = (0.95, 0.75, 0.20, 1)
+MUTED = (0.55, 0.57, 0.60, 1)
+TEXT = (0.92, 0.93, 0.95, 1)
+
+
+STATUS_IDLE = "idle"
+STATUS_RECORDING_DICTATE = "rec_dictate"
+STATUS_RECORDING_ASK = "rec_ask"
+STATUS_PROCESSING = "processing"
+STATUS_SPEAKING = "speaking"
+STATUS_ERROR = "error"
+STATUS_STREAM_CALIB = "stream_calib"
+STATUS_STREAM_LISTEN = "stream_listen"
+STATUS_STREAM_REC = "stream_rec"
+STATUS_STREAM_THINK = "stream_think"
+STATUS_STREAM_SPEAK = "stream_speak"
+
+STATUS_COLOR = {
+    STATUS_IDLE: MUTED,
+    STATUS_RECORDING_DICTATE: RED,
+    STATUS_RECORDING_ASK: RED,
+    STATUS_PROCESSING: YELLOW,
+    STATUS_SPEAKING: ACCENT,
+    STATUS_ERROR: RED,
+    STATUS_STREAM_CALIB: YELLOW,
+    STATUS_STREAM_LISTEN: GREEN,
+    STATUS_STREAM_REC: RED,
+    STATUS_STREAM_THINK: YELLOW,
+    STATUS_STREAM_SPEAK: ACCENT,
+}
+
+STATUS_TEXT = {
+    STATUS_IDLE: "idle",
+    STATUS_RECORDING_DICTATE: "gravando (ditado)",
+    STATUS_RECORDING_ASK: "gravando (pergunta)",
+    STATUS_PROCESSING: "processando",
+    STATUS_SPEAKING: "falando",
+    STATUS_ERROR: "erro",
+    STATUS_STREAM_CALIB: "🎧 stream: calibrando ruído",
+    STATUS_STREAM_LISTEN: "🎧 stream: ouvindo",
+    STATUS_STREAM_REC: "🎙️ stream: gravando sua fala",
+    STATUS_STREAM_THINK: "🧠 stream: pensando",
+    STATUS_STREAM_SPEAK: "🔊 stream: respondendo",
+}
+
+
+class StatusDot(Label):
+    """Círculo colorido que pulsa quando ativo."""
+    def __init__(self, **kw):
+        super().__init__(text="", size_hint=(None, None), size=(28, 28), **kw)
+        self._color = MUTED
+        self._pulse = 0.0
+        self.bind(pos=self._redraw, size=self._redraw)
+        Clock.schedule_interval(self._tick, 1 / 20)
+
+    def set_color(self, color):
+        self._color = color
+        self._redraw()
+
+    def _tick(self, dt):
+        self._pulse = (self._pulse + dt * 2) % (2 * 3.14159)
+        self._redraw()
+
+    def _redraw(self, *_):
+        self.canvas.clear()
+        import math
+        with self.canvas:
+            r, g, b, a = self._color
+            glow = 0.5 + 0.5 * abs(math.sin(self._pulse))
+            Color(r, g, b, 0.3 * glow)
+            Ellipse(pos=(self.x - 6, self.y - 6), size=(self.width + 12, self.height + 12))
+            Color(r, g, b, 1)
+            Ellipse(pos=self.pos, size=self.size)
+
+
+class Panel(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.padding = [12, 12, 12, 12]
+        self.spacing = 8
+        with self.canvas.before:
+            Color(*PANEL)
+            self._bg = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=self._up, size=self._up)
+
+    def _up(self, *_):
+        self._bg.pos = self.pos
+        self._bg.size = self.size
+
+
+class LevelBar(Label):
+    """Barra horizontal de nível de áudio (0..1)."""
+    def __init__(self, **kw):
+        super().__init__(text="", size_hint=(1, None), height=10, **kw)
+        self._level = 0.0
+        self._peak = 0.0
+        self._peak_decay_t = 0.0
+        self.bind(pos=self._redraw, size=self._redraw)
+        Clock.schedule_interval(self._decay, 1 / 30)
+
+    def set_level(self, v: float):
+        self._level = max(0.0, min(1.0, float(v)))
+        if self._level > self._peak:
+            self._peak = self._level
+            self._peak_decay_t = time.time()
+        self._redraw()
+
+    def _decay(self, dt):
+        # pico cai suavemente após 300ms sem novo máximo
+        if time.time() - self._peak_decay_t > 0.3:
+            self._peak = max(self._level, self._peak - 0.02)
+            self._redraw()
+
+    def _redraw(self, *_):
+        self.canvas.clear()
+        with self.canvas:
+            # fundo
+            Color(0.05, 0.06, 0.08, 1)
+            Rectangle(pos=self.pos, size=self.size)
+            # barra verde até ~0.6, amarela até 0.85, vermelha depois
+            w = self.width * self._level
+            if self._level > 0.85:
+                Color(*RED)
+            elif self._level > 0.6:
+                Color(*YELLOW)
+            else:
+                Color(*GREEN)
+            Rectangle(pos=self.pos, size=(w, self.height))
+            # marker do pico
+            px = self.width * self._peak
+            Color(1, 1, 1, 0.9)
+            Rectangle(pos=(self.x + px - 1, self.y), size=(2, self.height))
+
+
+# --------- Daemon de gravação em thread ---------
+class RecordingJob:
+    """
+    Executa gravação + STT + ação (dictate/ask) em thread.
+    Pode ser parado via session.stop touch.
+    """
+    def __init__(self, mode: str, app: "VoiceApp"):
+        self.mode = mode  # "dictate" | "ask"
+        self.app = app
+        self.session = ToggleSession(mode)
+        self.thread: threading.Thread | None = None
+        self._stop_called = False
+
+    def is_running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self):
+        if self.is_running():
+            return
+        # lockfile pra interoperar com os scripts CLI
+        if not self.session.acquire_or_stop():
+            # já tinha uma sessão viva: sinalizamos stop e saímos
+            return
+        self._stop_called = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if not self.is_running():
+            return
+        self._stop_called = True
+        # cria stop flag
+        self.session.stop.touch()
+
+    def _run(self):
+        try:
+            cfg = self.app.cfg
+            if self.mode == "dictate":
+                self.app.set_status(STATUS_RECORDING_DICTATE, "Gravando ditado…")
+            else:
+                self.app.set_status(STATUS_RECORDING_ASK, "Gravando pergunta…")
+
+            rec = Recorder(cfg)
+            result = rec.record_toggle(self.session.stop)
+            self.app.append_log(f"Gravou {result.duration_s:.2f}s")
+
+            if result.duration_s < 0.3 or not result.wav_bytes:
+                self.app.set_status(STATUS_IDLE, "Nada gravado.")
+                return
+
+            self.app.set_status(STATUS_PROCESSING, "Transcrevendo…")
+            stt = self.app.get_transcriber()
+            text = stt.transcribe(result.wav_bytes)
+            self.app.append_log(f"Transcrito: {text!r}")
+
+            if not text:
+                self.app.set_status(STATUS_IDLE, "Nada detectado.")
+                return
+
+            if self.mode == "dictate":
+                mode = cfg.get("output", {}).get("mode", "wtype")
+                status = type_text(text, mode=mode)
+                self.app.set_last_text(text)
+                self.app.set_status(STATUS_IDLE, f"✅ {status}")
+                notify("✅ Ditado", text[:200])
+            else:
+                self.app.set_last_text(f"Você: {text}")
+                self.app.set_status(STATUS_PROCESSING, "Perguntando ao LLM…")
+                try:
+                    answer = ask_llm(text, cfg)
+                except Exception as e:
+                    self.app.set_status(STATUS_ERROR, f"LLM falhou: {e}")
+                    notify("❌ LLM falhou", str(e)[:200], urgency="critical")
+                    return
+                self.app.set_last_text(f"Você: {text}\n\n🤖 {answer}")
+                notify("🤖 Resposta", answer[:400])
+                if cfg.get("tts", {}).get("enabled"):
+                    self.app.set_status(STATUS_SPEAKING, "Falando resposta…")
+                    speak(answer, cfg)
+                self.app.set_status(STATUS_IDLE, "Pronto.")
+        except Exception as e:
+            self.app.set_status(STATUS_ERROR, f"Erro: {e}")
+            self.app.append_log(f"ERRO: {e}")
+        finally:
+            self.session.cleanup()
+
+
+class VoiceApp(App):
+    status = StringProperty(STATUS_IDLE)
+    status_msg = StringProperty("Pronto.")
+    hotkeys_enabled = BooleanProperty(True)
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.cfg = load_config()
+        self._transcriber = None
+        self._transcriber_lock = threading.Lock()
+        self.dictate_job = RecordingJob("dictate", self)
+        self.ask_job = RecordingJob("ask", self)
+        self._log_tail_pos = 0
+        # Streaming
+        self._stream_conv: StreamingConversation | None = None
+        self._stream_thread: threading.Thread | None = None
+
+    # ---------- Core helpers ----------
+    def get_transcriber(self) -> Transcriber:
+        with self._transcriber_lock:
+            if self._transcriber is None:
+                self.set_status(STATUS_PROCESSING, "Carregando modelo Whisper (1x)…")
+                self._transcriber = Transcriber(self.cfg)
+            return self._transcriber
+
+    def set_status(self, status: str, msg: str = ""):
+        def apply(dt):
+            self.status = status
+            if msg:
+                self.status_msg = msg
+                self.append_log(msg)
+            self._refresh_dot()
+        Clock.schedule_once(apply, 0)
+
+    def set_last_text(self, t: str):
+        Clock.schedule_once(lambda dt: setattr(self.last_text, "text", t), 0)
+
+    def append_log(self, line: str):
+        ts = time.strftime("%H:%M:%S")
+        def apply(dt):
+            self.log_view.text = (self.log_view.text + f"[{ts}] {line}\n")[-8000:]
+            # auto-scroll ao fim
+            self.log_scroll.scroll_y = 0
+        Clock.schedule_once(apply, 0)
+
+    def _refresh_dot(self, *_):
+        self.dot.set_color(STATUS_COLOR[self.status])
+        self.status_label.text = f"[b]{STATUS_TEXT[self.status]}[/b]  —  {self.status_msg}"
+
+    # ---------- Ações ----------
+    def action_dictate(self, *_):
+        if self.dictate_job.is_running():
+            self.dictate_job.stop()
+        else:
+            self.dictate_job.start()
+
+    def action_ask(self, *_):
+        if self.ask_job.is_running():
+            self.ask_job.stop()
+        else:
+            self.ask_job.start()
+
+    def action_stop_all(self, *_):
+        self.dictate_job.stop()
+        self.ask_job.stop()
+        self.action_stream_stop()
+        self.set_status(STATUS_IDLE, "Parado.")
+
+    # ---------- Streaming ----------
+    def action_stream_toggle(self, *_):
+        if self._stream_thread and self._stream_thread.is_alive():
+            self.action_stream_stop()
+        else:
+            self.action_stream_start()
+
+    def action_stream_start(self):
+        if self._stream_thread and self._stream_thread.is_alive():
+            return
+        self.append_log("Stream: iniciando conversa fluida…")
+        self.set_status(STATUS_STREAM_CALIB, "Carregando STT e calibrando…")
+        self._update_stream_btn(True)
+
+        def run():
+            try:
+                stt = self.get_transcriber()
+                conv = StreamingConversation(
+                    cfg=self.cfg, stt=stt,
+                    on_state=self._on_stream_state,
+                    on_level=self._on_stream_level,
+                    on_user=self._on_stream_user,
+                    on_assistant=self._on_stream_assistant,
+                )
+                self._stream_conv = conv
+                conv.run()
+            except Exception as e:
+                self.append_log(f"Stream erro: {e}")
+                self.set_status(STATUS_ERROR, f"Stream erro: {e}")
+            finally:
+                self._stream_conv = None
+                Clock.schedule_once(lambda dt: self._update_stream_btn(False), 0)
+                Clock.schedule_once(lambda dt: self._on_stream_level(0.0), 0)
+                self.set_status(STATUS_IDLE, "Stream finalizado.")
+
+        self._stream_thread = threading.Thread(target=run, daemon=True)
+        self._stream_thread.start()
+
+    def action_stream_stop(self, *_):
+        if self._stream_conv:
+            self.append_log("Stream: pedido de parada…")
+            self._stream_conv.stop()
+
+    def _on_stream_state(self, state: str):
+        mapping = {
+            "calibrando": (STATUS_STREAM_CALIB, "Calibrando ruído ambiente…"),
+            "aguardando": (STATUS_STREAM_LISTEN, "Ouvindo. Pode falar."),
+            "gravando": (STATUS_STREAM_REC, "Gravando sua fala…"),
+            "finalizando": (STATUS_STREAM_REC, "Fala detectada; processando…"),
+            "listening": (STATUS_STREAM_LISTEN, "Ouvindo…"),
+            "transcribing": (STATUS_PROCESSING, "Transcrevendo…"),
+            "thinking": (STATUS_STREAM_THINK, "Pensando…"),
+            "speaking": (STATUS_STREAM_SPEAK, "Respondendo…"),
+            "stopped": (STATUS_IDLE, "Encerrado por comando de voz."),
+            "error": (STATUS_ERROR, "Erro no stream."),
+            "idle": (STATUS_IDLE, "Pronto."),
+        }
+        st, msg = mapping.get(state, (STATUS_IDLE, state))
+        self.set_status(st, msg)
+
+    def _on_stream_level(self, v: float):
+        Clock.schedule_once(lambda dt: self.level_bar.set_level(v), 0)
+
+    def _on_stream_user(self, text: str):
+        def apply(dt):
+            self._append_chat("👤 ", text)
+        Clock.schedule_once(apply, 0)
+
+    def _on_stream_assistant(self, text: str):
+        def apply(dt):
+            self._append_chat("🤖 ", text)
+        Clock.schedule_once(apply, 0)
+
+    def _append_chat(self, prefix: str, text: str):
+        current = self.last_text.text
+        new = (current + "\n\n" if current else "") + prefix + text
+        # truncate pra não crescer infinito
+        if len(new) > 6000:
+            new = new[-6000:]
+        self.last_text.text = new
+
+    def _update_stream_btn(self, running: bool):
+        if running:
+            self.btn_stream.text = "⏹  Parar Stream"
+            self.btn_stream.background_color = RED
+        else:
+            self.btn_stream.text = "🌊  Stream (conversa)"
+            self.btn_stream.background_color = YELLOW
+
+    def action_speak_input(self, *_):
+        text = self.speak_input.text.strip()
+        if not text:
+            return
+        def run():
+            self.set_status(STATUS_SPEAKING, "Falando…")
+            speak(text, self.cfg)
+            self.set_status(STATUS_IDLE, "Pronto.")
+        threading.Thread(target=run, daemon=True).start()
+
+    def action_test_llm(self, *_):
+        def run():
+            self.set_status(STATUS_PROCESSING, "Testando LLM…")
+            try:
+                r = ask_llm("Diga 'olá, tudo funcionando' em uma frase curta.", self.cfg)
+                self.set_last_text(f"🤖 {r}")
+                self.set_status(STATUS_IDLE, "LLM OK.")
+            except Exception as e:
+                self.set_status(STATUS_ERROR, f"LLM erro: {e}")
+        threading.Thread(target=run, daemon=True).start()
+
+    def action_reload_config(self, *_):
+        self.cfg = load_config()
+        self._transcriber = None  # força recarregar se trocou modelo
+        self.set_status(STATUS_IDLE, "Config recarregada.")
+
+    def action_toggle_tts(self, switch, value):
+        self.cfg.setdefault("tts", {})["enabled"] = bool(value)
+        self.append_log(f"TTS = {bool(value)}")
+
+    def action_toggle_hotkeys(self, switch, value):
+        # Habilita/desabilita os atalhos globais do GNOME (F2 / Shift+F2)
+        self.hotkeys_enabled = bool(value)
+        schema = "org.gnome.settings-daemon.plugins.media-keys"
+        base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+        try:
+            if value:
+                subprocess.run(
+                    ["gsettings", "set", schema, "custom-keybindings",
+                     f"['{base}/voice-dictate/', '{base}/voice-ask/']"],
+                    check=True,
+                )
+                self.append_log("Atalhos globais ativados (F2 / Shift+F2).")
+            else:
+                subprocess.run(
+                    ["gsettings", "set", schema, "custom-keybindings", "[]"],
+                    check=True,
+                )
+                self.append_log("Atalhos globais desativados.")
+        except Exception as e:
+            self.append_log(f"Falha ao mudar atalhos: {e}")
+
+    # ---------- Tail de log em background ----------
+    def _poll_log(self, dt):
+        f = LOG_DIR / "voice.log"
+        if not f.exists():
+            return
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(self._log_tail_pos)
+                data = fh.read()
+                self._log_tail_pos = fh.tell()
+            if data:
+                for line in data.decode(errors="ignore").splitlines():
+                    if line.strip():
+                        # Evita duplicar: só mostra se não for ruído repetido
+                        pass  # já logamos pelas chamadas internas; evitar double
+        except Exception:
+            pass
+
+    # ---------- UI ----------
+    def build(self):
+        self.title = "Voice — ditado & chat (PT-BR)"
+        root = BoxLayout(orientation="vertical", padding=12, spacing=10)
+
+        # Header: status
+        header = Panel(orientation="horizontal", size_hint=(1, None), height=70)
+        self.dot = StatusDot()
+        header.add_widget(BoxLayout(size_hint=(None, 1), width=14))
+        header.add_widget(self.dot)
+        self.status_label = Label(
+            text="[b]idle[/b]  —  Pronto.",
+            markup=True, halign="left", valign="middle",
+            color=TEXT, font_size=18,
+        )
+        self.status_label.bind(size=lambda *a: setattr(self.status_label, "text_size", self.status_label.size))
+        header.add_widget(self.status_label)
+
+        # Toggle hotkeys
+        hk_box = BoxLayout(orientation="vertical", size_hint=(None, 1), width=140)
+        hk_box.add_widget(Label(text="Atalhos globais", color=TEXT, font_size=12, halign="center"))
+        self.hk_switch = Switch(active=True, size_hint=(1, None), height=32)
+        self.hk_switch.bind(active=self.action_toggle_hotkeys)
+        hk_box.add_widget(self.hk_switch)
+        hk_box.add_widget(Label(text="F2  |  Shift+F2", color=MUTED, font_size=11, halign="center"))
+        header.add_widget(hk_box)
+
+        root.add_widget(header)
+
+        # Botões principais
+        btns = BoxLayout(orientation="horizontal", size_hint=(1, None), height=56, spacing=8)
+        self.btn_dictate = self._mkbtn("🎙️  Ditar  (F2)", ACCENT, self.action_dictate)
+        self.btn_ask = self._mkbtn("💬  Perguntar  (Shift+F2)", GREEN, self.action_ask)
+        self.btn_stream = self._mkbtn("🌊  Stream (conversa)", YELLOW, self.action_stream_toggle)
+        self.btn_stop = self._mkbtn("⏹  Parar", RED, self.action_stop_all)
+        btns.add_widget(self.btn_dictate)
+        btns.add_widget(self.btn_ask)
+        btns.add_widget(self.btn_stream)
+        btns.add_widget(self.btn_stop)
+        root.add_widget(btns)
+
+        # Barra de nível de áudio
+        level_row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=18, spacing=6)
+        level_row.add_widget(Label(text="Mic", color=MUTED, size_hint=(None, 1), width=30, font_size=11))
+        self.level_bar = LevelBar()
+        level_row.add_widget(self.level_bar)
+        root.add_widget(level_row)
+
+        # Área: conversa / último texto
+        txt_panel = Panel(orientation="vertical", size_hint=(1, 0.45))
+        head_row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=22)
+        head_row.add_widget(Label(text="Conversa / último texto", color=MUTED, halign="left", valign="middle"))
+        clr_btn = Button(text="limpar", size_hint=(None, 1), width=70, background_normal="",
+                         background_color=(0.25, 0.26, 0.30, 1), color=TEXT, font_size=11)
+        clr_btn.bind(on_release=lambda *a: setattr(self.last_text, "text", ""))
+        head_row.add_widget(clr_btn)
+        txt_panel.add_widget(head_row)
+        self.last_text = TextInput(
+            text="", readonly=True, background_color=(0.06, 0.07, 0.09, 1),
+            foreground_color=TEXT, cursor_color=TEXT, font_size=14,
+        )
+        txt_panel.add_widget(self.last_text)
+        root.add_widget(txt_panel)
+
+        # Linha TTS + teste
+        tts_row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=44, spacing=8)
+        tts_row.add_widget(Label(text="TTS", color=TEXT, size_hint=(None, 1), width=40))
+        tts_switch = Switch(active=self.cfg.get("tts", {}).get("enabled", True),
+                            size_hint=(None, 1), width=80)
+        tts_switch.bind(active=self.action_toggle_tts)
+        tts_row.add_widget(tts_switch)
+        self.speak_input = TextInput(
+            text="Olá, isto é um teste do sintetizador.", multiline=False,
+            background_color=(0.06, 0.07, 0.09, 1), foreground_color=TEXT,
+        )
+        tts_row.add_widget(self.speak_input)
+        tts_row.add_widget(self._mkbtn("🔊  Falar", ACCENT, self.action_speak_input, width=100))
+        tts_row.add_widget(self._mkbtn("🧪 LLM", MUTED, self.action_test_llm, width=80))
+        tts_row.add_widget(self._mkbtn("↻ Config", MUTED, self.action_reload_config, width=90))
+        root.add_widget(tts_row)
+
+        # Log
+        log_panel = Panel(orientation="vertical", size_hint=(1, 0.4))
+        log_panel.add_widget(Label(text="Log", color=MUTED, size_hint=(1, None), height=20, halign="left"))
+        self.log_scroll = ScrollView(size_hint=(1, 1))
+        self.log_view = TextInput(
+            text="", readonly=True, background_color=(0.04, 0.05, 0.07, 1),
+            foreground_color=(0.75, 0.82, 0.70, 1), font_size=12,
+            size_hint=(1, None),
+        )
+        self.log_view.bind(minimum_height=self.log_view.setter("height"))
+        self.log_scroll.add_widget(self.log_view)
+        log_panel.add_widget(self.log_scroll)
+        root.add_widget(log_panel)
+
+        # Status inicial
+        Clock.schedule_once(lambda dt: self._refresh_dot(), 0)
+        Clock.schedule_interval(self._poll_log, 1.0)
+        self.append_log(f"Voice GUI iniciada. Config: {CONFIG_PATH}")
+        self.append_log(f"Provider LLM: {self.cfg['llm']['provider']} / {self.cfg['llm']['model']}")
+        return root
+
+    def _mkbtn(self, text: str, color, cb, width: int | None = None) -> Button:
+        b = Button(
+            text=text, background_normal="", background_color=color,
+            color=TEXT, font_size=14, bold=True,
+        )
+        if width:
+            b.size_hint = (None, 1)
+            b.width = width
+        b.bind(on_release=cb)
+        return b
+
+
+if __name__ == "__main__":
+    VoiceApp().run()

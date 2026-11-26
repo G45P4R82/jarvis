@@ -1,0 +1,64 @@
+#!/home/juan/Homelab/voice/.venv/bin/python
+"""
+voice-ask: fala a pergunta, IA responde por voz + notificação.
+Toggle igual ao voice-dictate.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from voice_core import (  # noqa: E402
+    ToggleSession, Recorder, Transcriber, load_config,
+    notify, beep, ask_llm, speak, log,
+)
+
+
+def main() -> int:
+    session = ToggleSession("ask")
+    if not session.acquire_or_stop():
+        return 0
+
+    try:
+        cfg = load_config()
+        notify("🎙️ Pergunte…", "Fale sua pergunta. Atalho de novo para enviar.", urgency="low")
+        beep(900, 60)
+
+        rec = Recorder(cfg)
+        result = rec.record_toggle(session.stop)
+        log(f"Gravou {result.duration_s:.2f}s")
+
+        if result.duration_s < 0.3 or not result.wav_bytes:
+            notify("⚠️ Vazio", "Nada gravado.", urgency="low")
+            return 0
+
+        notify("🧠 Transcrevendo…", "", urgency="low")
+        beep(600, 40)
+        stt = Transcriber(cfg)
+        question = stt.transcribe(result.wav_bytes)
+        if not question:
+            notify("⚠️ Sem áudio compreensível", "", urgency="low")
+            return 0
+
+        log(f"Pergunta: {question}")
+        notify(f"🗣️ Você: {question[:150]}", "Pensando…", urgency="low")
+
+        try:
+            answer = ask_llm(question, cfg)
+        except Exception as e:
+            log(f"LLM erro: {e}")
+            notify("❌ LLM falhou", str(e)[:300], urgency="critical")
+            return 1
+
+        log(f"Resposta: {answer}")
+        notify("🤖 Resposta", answer[:400], urgency="normal")
+        beep(1200, 50)
+        speak(answer, cfg)
+        return 0
+    finally:
+        session.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

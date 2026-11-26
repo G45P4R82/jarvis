@@ -1,0 +1,61 @@
+# ====== NUNCA COMMITAR ======
+# Credenciais / configs com secrets
+.env
+.env.*
+*.key
+*.pem
+*.cert
+secrets/
+credentials/
+
+# Arquivos do opencode do usuário (contêm API keys)
+opencode.json
+auth.json
+auth.json.bkp
+
+# ====== Ambiente Python ======
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ====== Modelos (grandes, baixar via script) ======
+models/whisper/
+models/piper/pt_BR-*.onnx
+models/piper/pt_BR-*.onnx.json
+models/piper/piper/
+
+# ====== Logs e temporários ======
+logs/
+*.log
+*.wav
+*.tmp
+/tmp/
+
+# ====== IDE / SO ======
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ====== Kivy ======
+.kivy/
+
+# ====== Específico Jarvis ======
+# Config real do usuário (paths pessoais, provider escolhido)
+config.toml
+config.local.toml
+*.local.toml
+
+# .desktop pessoal (contém path absoluto do usuário)
+*.desktop

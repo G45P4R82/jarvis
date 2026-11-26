@@ -1,0 +1,60 @@
+#!/home/juan/Homelab/voice/.venv/bin/python
+"""
+voice-dictate: ditado por voz global.
+
+1ª invocação: inicia gravação (toggle).
+2ª invocação (mesmo atalho): para a gravação, transcreve e digita no app em foco.
+Também para sozinho após N segundos de silêncio (config.toml).
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from voice_core import (  # noqa: E402
+    ToggleSession, Recorder, Transcriber, load_config,
+    notify, beep, type_text, log,
+)
+
+
+def main() -> int:
+    session = ToggleSession("dictate")
+    if not session.acquire_or_stop():
+        # segunda invocação: só sinalizamos stop e saímos.
+        return 0
+
+    try:
+        cfg = load_config()
+        notify("🎙️ Gravando…", "Fale agora. Aperte o atalho de novo para parar.", urgency="low")
+        beep(900, 60)
+
+        rec = Recorder(cfg)
+        result = rec.record_toggle(session.stop)
+        log(f"Gravou {result.duration_s:.2f}s")
+
+        if result.duration_s < 0.3 or not result.wav_bytes:
+            notify("⚠️ Vazio", "Nada gravado.", urgency="low")
+            return 0
+
+        notify("🧠 Transcrevendo…", f"{result.duration_s:.1f}s de áudio", urgency="low")
+        beep(600, 40)
+        stt = Transcriber(cfg)
+        text = stt.transcribe(result.wav_bytes)
+
+        if not text:
+            notify("⚠️ Nada detectado", "O Whisper não entendeu nada.", urgency="low")
+            return 0
+
+        log(f"Texto: {text}")
+        mode = cfg.get("output", {}).get("mode", "wtype")
+        status = type_text(text, mode=mode)
+        notify("✅ " + status, text[:200])
+        beep(1200, 50)
+        return 0
+    finally:
+        session.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

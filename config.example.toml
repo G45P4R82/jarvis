@@ -1,0 +1,101 @@
+# J.A.R.V.I.S — configuração de exemplo
+# Copie este arquivo para `config.toml` e ajuste:
+#   cp config.example.toml config.toml
+# Tudo é lido a cada execução (não precisa reiniciar daemon).
+
+[audio]
+# Nome parcial do microfone (match case-insensitive em sd.query_devices()).
+# Deixe vazio ("") para usar o default do sistema.
+# Exemplos: "Logi" (Logitech headset), "USB", "Blue Yeti"
+input_device_name = ""
+samplerate = 16000
+channels = 1
+# Modo clássico (ditado/ask): auto-stop por silêncio.
+auto_stop_silence_s = 2.5
+# Energia (RMS) abaixo deste nível conta como silêncio no modo clássico.
+silence_rms = 0.008
+# Tempo máximo de gravação (segurança)
+max_record_s = 120
+
+# -------- VAD avançado (modo streaming) --------
+# Tempo de calibração do ruído ambiente no início de cada turno
+vad_calibration_s = 0.4
+# threshold = ruido_ambiente * vad_noise_margin (mais alto = menos sensível)
+vad_noise_margin = 2.5
+# Voz contínua mínima pra considerar que começou a falar (evita estalos)
+vad_min_voice_s = 0.25
+# Silêncio após voz pra parar (hangover). Menor = mais responsivo.
+vad_silence_hangover_s = 0.8
+# Se não detectar voz nesse tempo após calibração, aborta o turno
+vad_max_wait_voice_s = 15.0
+
+[stream]
+# Pausa entre a resposta do LLM e começar a ouvir de novo (segundos)
+turn_gap_s = 0.3
+# Palavras que, se aparecerem na transcrição, encerram o modo streaming
+stop_words = ["tchau", "encerrar", "parar", "fim da conversa", "sair"]
+# Manter histórico de contexto entre turnos
+keep_context = true
+# Máximo de turnos de histórico pra enviar ao LLM
+max_history_turns = 10
+
+[whisper]
+# Diretório de cache dos modelos faster-whisper (deixe vazio pra usar cache HF padrão)
+model_dir = ""
+# Tamanhos: tiny, base, small (recomendado), medium, large-v3
+model_size = "small"
+language = "pt"
+# "int8" (rápido, CPU) ou "int8_float16" (GPU)
+compute_type = "int8"
+# número de threads de CPU para transcrição
+cpu_threads = 8
+
+[output]
+# "wtype"     : digita no app em foco (Wayland)
+# "clipboard" : copia e notifica (cole com Ctrl+V)
+# "both"      : digita e também copia
+mode = "wtype"
+
+[tts]
+enabled = true
+# Usa o piper-tts do pip (v1.8.0+) via `python -m piper` - compatível com modelos retreinados.
+# Ajuste pro Python do seu venv:
+piper_bin = "./.venv/bin/python"
+piper_args = ["-m", "piper"]
+# Vozes PT-BR recomendadas (baixe em models/piper/):
+#   pt_BR-cadu-medium.onnx     (masculina, mais natural - RECOMENDADA)
+#   pt_BR-faber-medium.onnx    (masculina clássica)
+#   pt_BR-jeff-medium.onnx     (masculina alternativa)
+#   pt_BR-edresson-low.onnx    (feminina, qualidade baixa)
+voice_model = "./models/piper/pt_BR-cadu-medium.onnx"
+
+[llm]
+# Provider atualmente suportados:
+#   "openai"         : OpenAI API (requer OPENAI_API_KEY no ambiente ou api_key abaixo)
+#   "openai_azure"   : Azure OpenAI (lê config de opencode.json)
+#   "anthropic"      : Anthropic API (requer ANTHROPIC_API_KEY)
+#   "anthropic_azure": Azure Anthropic via opencode.json (pode não estar disponível)
+provider = "openai"
+model = "gpt-4o-mini"
+
+# OPÇÃO A — chaves via variáveis de ambiente (recomendado)
+# Defina no seu shell:
+#   export OPENAI_API_KEY=sk-...
+#   export ANTHROPIC_API_KEY=sk-ant-...
+
+# OPÇÃO B — chave via arquivo (NÃO COMMITAR config.toml real!)
+# api_key = "sk-..."
+# base_url = "https://api.openai.com/v1"  # opcional
+
+# OPÇÃO C — reaproveitar config do opencode-cli (se você usa):
+# Caminho pro opencode.json que já tem suas chaves/endpoints:
+# opencode_config = "~/.config/opencode/opencode.json"
+
+system_prompt = "Você é um assistente de voz em PT-BR. Seja breve (máximo 3 frases), direto e natural. Sem markdown, sem listas, sem código. Responda como se estivesse falando."
+max_tokens = 400
+
+[theme]
+# Paleta da GUI JARVIS: "cyan" (padrão), "amber", "green", "purple"
+primary = "cyan"
+# true = reduz brilho pra uso prolongado
+dim = false

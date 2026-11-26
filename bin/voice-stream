@@ -1,0 +1,68 @@
+#!/home/juan/Homelab/voice/.venv/bin/python
+"""
+voice-stream: conversa fluida por voz via CLI.
+Entra em loop: calibra -> ouve -> transcreve -> LLM -> fala -> repete.
+Para com Ctrl+C ou dizendo "tchau" / "parar".
+"""
+from __future__ import annotations
+
+import signal
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from voice_core import (  # noqa: E402
+    load_config, Transcriber, StreamingConversation, notify, log,
+)
+
+
+def main() -> int:
+    cfg = load_config()
+    print("Carregando STT…")
+    stt = Transcriber(cfg)
+    stop_ev = threading.Event()
+
+    def on_sigint(*_):
+        print("\n[ctrl+c] parando…", flush=True)
+        stop_ev.set()
+
+    signal.signal(signal.SIGINT, on_sigint)
+    signal.signal(signal.SIGTERM, on_sigint)
+
+    def on_state(s):
+        emoji = {
+            "calibrando": "🎛️  calibrando ruído",
+            "aguardando": "👂 ouvindo…",
+            "gravando": "🎙️  gravando",
+            "finalizando": "⏳ finalizando",
+            "listening": "👂 ouvindo…",
+            "transcribing": "🧠 transcrevendo",
+            "thinking": "💭 pensando",
+            "speaking": "🔊 respondendo",
+            "stopped": "🛑 encerrado",
+            "error": "❌ erro",
+            "idle": "💤 idle",
+        }.get(s, s)
+        print(f"  {emoji}", flush=True)
+
+    def on_user(t):
+        print(f"\n👤 Você: {t}", flush=True)
+
+    def on_assistant(t):
+        print(f"🤖 IA:   {t}", flush=True)
+
+    notify("🌊 Stream iniciado", "Diga 'tchau' ou pressione Ctrl+C para parar.")
+    conv = StreamingConversation(
+        cfg=cfg, stt=stt,
+        on_state=on_state, on_level=lambda v: None,
+        on_user=on_user, on_assistant=on_assistant,
+        stop_event=stop_ev,
+    )
+    conv.run()
+    notify("🌊 Stream encerrado", "")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
