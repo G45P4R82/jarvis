@@ -109,21 +109,21 @@ class RecordingJob:
             if self.mode == "dictate":
                 mode = cfg.get("output", {}).get("mode", "wtype")
                 status = type_text(text, mode=mode)
-                self.app.transcript.add_system(f"dictate → {status}")
-                self.app.transcript.add_user(text)
+                self.app.transcript_system(f"dictate → {status}")
+                self.app.transcript_user(text)
                 self.app.set_state(STATE_IDLE, "✓ typed")
                 notify("✅ Dictate", text[:200])
             else:
-                self.app.transcript.add_user(text)
+                self.app.transcript_user(text)
                 self.app.set_state(STATE_THINKING)
                 try:
                     answer = ask_llm(text, cfg)
                 except Exception as e:
-                    self.app.transcript.add_system(f"LLM erro: {e}")
+                    self.app.transcript_system(f"LLM erro: {e}")
                     self.app.set_state(STATE_ERROR, f"LLM: {e}")
                     notify("❌ LLM", str(e)[:200], urgency="critical")
                     return
-                self.app.transcript.add_assistant(answer)
+                self.app.transcript_assistant(answer)
                 notify("🤖 Jarvis", answer[:400])
                 if cfg.get("tts", {}).get("enabled"):
                     self.app.set_state(STATE_SPEAKING)
@@ -148,7 +148,7 @@ class JarvisApp(App):
         self._stream_conv: StreamingConversation | None = None
         self._stream_thread: threading.Thread | None = None
 
-    # ---------- state facade ----------
+    # ---------- state facade (thread-safe) ----------
     def set_state(self, state: str, msg: str = ""):
         def apply(dt):
             self.arc.set_state(state)
@@ -161,6 +161,15 @@ class JarvisApp(App):
             self.arc.set_level(v)
             self.waveform.set_level(v)
         Clock.schedule_once(apply, 0)
+
+    def transcript_user(self, text: str):
+        Clock.schedule_once(lambda dt: self.transcript.add_user(text), 0)
+
+    def transcript_assistant(self, text: str):
+        Clock.schedule_once(lambda dt: self.transcript.add_assistant(text), 0)
+
+    def transcript_system(self, text: str):
+        Clock.schedule_once(lambda dt: self.transcript.add_system(text), 0)
 
     def get_transcriber(self) -> Transcriber:
         with self._transcriber_lock:
@@ -197,7 +206,7 @@ class JarvisApp(App):
     def action_stream_start(self):
         if self._stream_thread and self._stream_thread.is_alive():
             return
-        self.transcript.add_system("Stream iniciado — diga 'tchau' para encerrar.")
+        self.transcript_system("Stream iniciado — diga 'tchau' para encerrar.")
         self.set_state(STATE_CALIBRATING)
         self.btn_stream.active = True
         self.btn_stream.text = "STOP STREAM"
