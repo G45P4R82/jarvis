@@ -331,7 +331,7 @@ class JarvisApp(App):
             if value:
                 subprocess.run(
                     ["gsettings", "set", schema, "custom-keybindings",
-                     f"['{base}/jarvis-dictate/', '{base}/jarvis-ask/']"],
+                      f"['{base}/jarvis-dictate/', '{base}/jarvis-ask/']"],
                     check=False,
                 )
                 log("Hotkeys ON")
@@ -386,7 +386,7 @@ class JarvisApp(App):
         self.btn_dictate = HudButton(text="DICTATE", shortcut="[F2]", accent=CYAN,
                                      height=56)
         self.btn_dictate.bind(on_release=self.action_dictate)
-        self.btn_ask = HudButton(text="ASK", shortcut="[⇧ F2]", accent=CYAN, height=56)
+        self.btn_ask = HudButton(text="ASK (manual)", shortcut="[⇧ F2]", accent=CYAN, height=56)
         self.btn_ask.bind(on_release=self.action_ask)
         self.btn_stream = HudButton(text="STREAM", shortcut="", accent=AMBER, height=56)
         self.btn_stream.bind(on_release=self.action_stream_toggle)

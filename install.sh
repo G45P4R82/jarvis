@@ -91,8 +91,8 @@ if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-dictate/ name 'Jarvis Dictate'
     gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-dictate/ command "$PROJECT_DIR/bin/voice-dictate"
     gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-dictate/ binding 'F2'
-    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-ask/ name 'Jarvis Ask'
-    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-ask/ command "$PROJECT_DIR/bin/voice-ask"
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-ask/ name 'Jarvis Conversa'
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-ask/ command "$PROJECT_DIR/bin/voice-stream"
     gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$BASE/jarvis-ask/ binding '<Shift>F2'
     ok "Atalhos GNOME OK"
 fi
@@ -125,7 +125,7 @@ cat <<EOF
 ║      (ou export OPENAI_API_KEY no seu .bashrc/.zshrc)        ║
 ║   2. Rode:  ./bin/voice-gui                                  ║
 ║      Ou procure "J.A.R.V.I.S" no menu de aplicativos         ║
-║   3. Atalhos: F2 = ditar, Shift+F2 = perguntar               ║
+║   3. Atalhos: F2 = ditar, Shift+F2 = conversa fluida         ║
 ║   4. (Opcional) descubra seu homelab:                        ║
 ║      ./bin/jarvis-discover                                   ║
 ║      mv homelab/inventory.suggested.yaml \\                  ║

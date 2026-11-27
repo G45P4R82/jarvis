@@ -7,8 +7,8 @@
 ## Features
 
 - 🎙️ **Global dictation**: press `F2`, speak, text is typed into the focused app (via `wtype`).
-- 💬 **Voice question**: press `Shift+F2`, speak, LLM answers with text + voice.
-- 🌊 **Streaming conversation**: continuous loop (listen → think → speak → listen) with context memory.
+- 💬 **Voice question**: manual one-shot mode, available when an isolated question is preferred.
+- 🌊 **Streaming conversation (default)**: start once and keep talking; Jarvis listens → thinks → speaks → listens again with context memory.
 - 🧠 **Adaptive VAD**: calibrates ambient noise each turn, ignores clicks/coughs, responsive hangover.
 - 🛠️ **Tool use (function calling)** — Jarvis calls real tools to answer your questions:
     - **system** — CPU/RAM/disk, docker ps/logs/restart, log file reader
@@ -47,7 +47,7 @@ The installer:
 4. downloads a PT-BR Piper voice (`cadu-medium`, ~63MB),
 5. downloads JARVIS fonts (Orbitron + JetBrains Mono),
 6. creates `config.toml` from the example,
-7. registers GNOME global shortcuts `F2` / `Shift+F2`,
+7. registers GNOME global shortcuts `F2` / `Shift+F2` (conversation mode),
 8. adds a `.desktop` entry so you can find "J.A.R.V.I.S" in the apps menu.
 
 ## Configure your LLM
@@ -86,15 +86,16 @@ Or launch "J.A.R.V.I.S" from your apps menu.
 ### CLI
 ```bash
 ./bin/voice-dictate    # toggle dictation
-./bin/voice-ask        # toggle ask
-./bin/voice-stream     # streaming conversation (Ctrl+C or say "tchau")
+./bin/voice-ask        # manual one-shot question
+./bin/voice-stream     # default: continuous conversation (Ctrl+C or say "tchau")
+./bin/voice-bench 10   # measure end-to-end latency (p50/p95 of TTFT and first audio)
 ```
 
 ### Global shortcuts (GNOME)
 | Key | Action |
 |---|---|
 | `F2` | Dictate (toggle) |
-| `Shift+F2` | Ask (toggle) |
+| `Shift+F2` | Conversa fluida (inicia/paralisa o loop) |
 
 Change the shortcut via:
 ```bash
@@ -174,8 +175,8 @@ jarvis/
 ├── bin/
 │   ├── voice-core.py       # library: record, VAD, STT, type, LLM, TTS, streaming
 │   ├── voice-dictate       # dictation toggle
-│   ├── voice-ask           # question toggle
-│   ├── voice-stream        # streaming CLI
+│   ├── voice-ask           # manual one-shot question
+│   ├── voice-stream        # default continuous conversation
 │   ├── voice-gui           # Kivy GUI (JARVIS theme)
 │   └── jarvis-discover     # auto-discovery of your homelab
 ├── tools/
@@ -212,7 +213,7 @@ jarvis/
 
 | Problem | Fix |
 |---|---|
-| Nothing happens on `F2` | `tail -f logs/voice.log` ; check `gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings` |
+| Nothing happens on `F2`/`Shift+F2` | `tail -f logs/voice.log` ; check `gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings` |
 | "wtype failed" | app blocks synthetic input — falls back to clipboard, paste with Ctrl+V |
 | Poor transcription | switch to `whisper.model_size = "medium"` (slower, better) |
 | Wrong mic picked | set `audio.input_device_name` to a substring of your mic name |
@@ -225,7 +226,7 @@ jarvis/
 
 - STT and TTS run **100% on your machine**. Nothing leaves.
 - `voice-dictate` **never** sends anything to the cloud.
-- `voice-ask` and `voice-stream` send the transcribed text (not the audio) to your chosen LLM provider.
+- `voice-ask` and `voice-stream` send the transcribed text (not the audio) to your chosen LLM provider. `voice-stream` keeps listening after each answer.
 - No telemetry.
 
 ## Credits

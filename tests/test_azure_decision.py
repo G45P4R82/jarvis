@@ -4,8 +4,15 @@ Snippet original usando azure-identity + typesafe_sdk.
 
 Como rodar (depois de instalar deps):
     source ../.env
-    python test_azure_decision.py
+    pytest -m live tests/test_azure_decision.py
 """
+import pytest
+
+pytest.importorskip("azure.identity", reason="azure-identity não instalado")
+pytest.importorskip("typesafe_sdk", reason="typesafe_sdk não instalado")
+
+pytestmark = pytest.mark.live
+
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from typesafe_sdk import Noul, TypeSafeClient
 

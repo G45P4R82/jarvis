@@ -50,27 +50,32 @@ def run_tool(name: str, args: dict, cfg: dict,
         return res
 
     timeout = spec.timeout_s
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1,
+                                               thread_name_prefix=f"tool-{name}")
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            future = ex.submit(spec.func, cfg=cfg, **(args or {}))
-            try:
-                result = future.result(timeout=timeout)
-                res = {"ok": True, "tool": name, "args": args,
-                       "result": result, "error": None,
-                       "duration_s": round(time.time() - started, 3)}
-            except concurrent.futures.TimeoutError:
-                res = {"ok": False, "tool": name, "args": args,
-                       "result": None, "error": f"timeout após {timeout}s",
-                       "duration_s": timeout}
-            except Exception as e:
-                res = {"ok": False, "tool": name, "args": args,
-                       "result": None,
-                       "error": f"{type(e).__name__}: {e}",
-                       "duration_s": round(time.time() - started, 3)}
+        future = ex.submit(spec.func, cfg=cfg, **(args or {}))
+        try:
+            result = future.result(timeout=timeout)
+            res = {"ok": True, "tool": name, "args": args,
+                   "result": result, "error": None,
+                   "duration_s": round(time.time() - started, 3)}
+        except concurrent.futures.TimeoutError:
+            res = {"ok": False, "tool": name, "args": args,
+                   "result": None, "error": f"timeout após {timeout}s",
+                   "duration_s": timeout}
+        except Exception as e:
+            res = {"ok": False, "tool": name, "args": args,
+                   "result": None,
+                   "error": f"{type(e).__name__}: {e}",
+                   "duration_s": round(time.time() - started, 3)}
     except Exception as e:
         res = {"ok": False, "tool": name, "args": args,
                "result": None, "error": f"runner: {e}",
                "duration_s": round(time.time() - started, 3)}
+    finally:
+        # Não esperar a thread lenta: abandonamos para não bloquear o loop de voz.
+        # A thread vira daemon implícito do processo e termina sozinha quando a func retornar.
+        ex.shutdown(wait=False)
 
     _append_log({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), **res})
     if on_end:

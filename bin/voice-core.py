@@ -370,6 +370,125 @@ def type_text(text: str, mode: str = "wtype") -> str:
 
 # ------------------------- TTS -------------------------
 
+class StreamingSpeaker:
+    """
+    Piper persistente + aplay consumindo RAW PCM via pipe.
+    Alimenta sentenças por `feed()` enquanto o LLM ainda gera tokens.
+    Começa a falar na 1ª sentença; não espera a resposta inteira.
+    """
+    def __init__(self, cfg: dict):
+        t = cfg.get("tts", {}) or {}
+        self.enabled = bool(t.get("enabled"))
+        self.proc = None
+        self.player = None
+        if not self.enabled:
+            return
+        piper = t["piper_bin"]
+        voice = t["voice_model"]
+        piper_args = list(t.get("piper_args", []))
+        sample_rate = int(t.get("sample_rate", 22050))  # cadu-medium = 22050
+        if not Path(voice).exists():
+            log(f"StreamingSpeaker: voz ausente: {voice}")
+            self.enabled = False
+            return
+        try:
+            self.proc = subprocess.Popen(
+                [piper, *piper_args, "--model", voice, "--output-raw"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            self.player = subprocess.Popen(
+                ["aplay", "-q", "-r", str(sample_rate), "-f", "S16_LE", "-t", "raw", "-c", "1", "-"],
+                stdin=self.proc.stdout, stderr=subprocess.DEVNULL,
+            )
+            # fecha a cópia local de stdout do piper no processo pai
+            try: self.proc.stdout.close()
+            except Exception: pass
+            log("StreamingSpeaker: piper+aplay iniciados.")
+        except Exception as e:
+            log(f"StreamingSpeaker init falhou: {e}")
+            self.enabled = False
+
+    def feed(self, sentence: str) -> None:
+        if not self.enabled or not self.proc or not self.proc.stdin:
+            return
+        s = (sentence or "").strip()
+        if not s:
+            return
+        try:
+            self.proc.stdin.write((s + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except Exception as e:
+            log(f"StreamingSpeaker feed falhou: {e}")
+            self.enabled = False
+
+    def close(self) -> None:
+        if not self.proc:
+            return
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=60)
+        except Exception:
+            try: self.proc.kill()
+            except Exception: pass
+        try:
+            if self.player:
+                self.player.wait(timeout=60)
+        except Exception:
+            try: self.player.kill()
+            except Exception: pass
+
+
+# Fim de sentença (pt-br): . ! ? ; ou \n. NÃO cortar depois de dígito (3.14) nem abreviação comum.
+_SENT_ABBR = {
+    "dr", "dra", "sr", "sra", "srta", "prof", "profa", "eng",
+    "ex", "etc", "vs", "ed", "pag", "obs", "fig", "av",
+}
+import re as _re_mod
+_SENT_END_RE = _re_mod.compile(r"(?<![0-9])([\.!?;])(?=\s|$)|\n")
+
+
+def _is_abbr_before(s: str, pos: int) -> bool:
+    """True se as letras imediatamente antes de `pos` formam uma abreviação conhecida."""
+    j = pos
+    k = j
+    while k > 0 and s[k - 1].isalpha():
+        k -= 1
+    word = s[k:j].lower()
+    return word in _SENT_ABBR
+
+
+def find_sentence_cut(s: str) -> int:
+    """
+    Retorna o índice (exclusivo) onde cortar após o último fim de sentença válido em `s`.
+    Ignora pontos de abreviação ('Dr.') e decimais ('3.14'). -1 se não houver corte.
+    """
+    cut = -1
+    for m in _SENT_END_RE.finditer(s):
+        end = m.end()
+        # verifica abreviação antes do . ! ? ; (não aplica a \n)
+        if m.group(1) is not None and _is_abbr_before(s, m.start(1)):
+            continue
+        cut = end
+    return cut
+
+
+def speak_streaming(text: str, cfg: dict) -> None:
+    """One-shot usando o pipeline streaming (compat com chamadas simples)."""
+    sp = StreamingSpeaker(cfg)
+    if not sp.enabled:
+        return
+    # quebra em sentenças simples pra começar a falar já na 1ª
+    import re
+    chunks = [c.strip() for c in re.split(r"(?<=[\.!?\n])\s+", text) if c.strip()]
+    for c in chunks:
+        sp.feed(c)
+    sp.close()
+
+
 def speak(text: str, cfg: dict) -> None:
     """
     Gera áudio com piper para arquivo temporário e toca com aplay.
@@ -496,7 +615,8 @@ def _resolve_llm_creds(llm: dict, provider_name: str) -> tuple[str, str]:
 def ask_llm(prompt: str, cfg: dict, history: list | None = None,
             tools_enabled: bool | None = None,
             on_tool_start=None, on_tool_end=None,
-            extra_system: str = "") -> str:
+            extra_system: str = "",
+            on_token=None) -> str:
     """
     history: lista de dicts [{'role': 'user'|'assistant', 'content': str}, ...]
     tools_enabled: None = usa cfg[tools][enabled]
@@ -586,9 +706,53 @@ def ask_llm(prompt: str, cfg: dict, history: list | None = None,
                 payload["max_completion_tokens"] = int(llm.get("max_tokens", 400))
             else:
                 payload["max_tokens"] = int(llm.get("max_tokens", 400))
-            if tools_enabled and tool_specs and step < max_steps:
+            step_tools_on = bool(tools_enabled and tool_specs and step < max_steps)
+            if step_tools_on:
                 payload["tools"] = tool_specs
                 payload["tool_choice"] = "auto"
+
+            # Streaming só quando não há tools nesta etapa (tool-calls em delta é refator maior)
+            use_stream = bool(on_token) and not step_tools_on
+
+            if use_stream:
+                payload["stream"] = True
+                try:
+                    import requests  # type: ignore
+                except ModuleNotFoundError:
+                    requests = None  # type: ignore
+                if requests is None:
+                    # fallback: desativa stream silenciosamente
+                    use_stream = False
+                    payload.pop("stream", None)
+
+            if use_stream:
+                acc = []
+                try:
+                    with requests.post(url, headers=headers, json=payload, stream=True, timeout=120) as r:
+                        if r.status_code >= 400:
+                            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
+                        for line in r.iter_lines(decode_unicode=True):
+                            if not line:
+                                continue
+                            if line.startswith("data: "):
+                                data_str = line[6:]
+                            else:
+                                continue
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except Exception:
+                                continue
+                            delta = chunk["choices"][0].get("delta", {}) if chunk.get("choices") else {}
+                            tok = delta.get("content") or ""
+                            if tok:
+                                acc.append(tok)
+                                try: on_token(tok)
+                                except Exception: pass
+                except requests.RequestException as e:  # type: ignore
+                    raise RuntimeError(f"LLM stream erro: {e}")
+                return "".join(acc).strip()
 
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -695,8 +859,16 @@ class StreamingConversation:
                 if self._should_stop():
                     break
                 if result.duration_s < 0.3 or not result.wav_bytes:
-                    log("Stream: nada captado (timeout de espera), encerrando.")
-                    break
+                    # timeout de VAD sem voz: não encerra, volta a escutar (hands-free)
+                    silent_turns = getattr(self, "_silent_turns", 0) + 1
+                    self._silent_turns = silent_turns
+                    max_silent = int(self.cfg.get("stream", {}).get("max_silent_turns", 0))
+                    if max_silent and silent_turns >= max_silent:
+                        log(f"Stream: {silent_turns} ciclos de silêncio, encerrando.")
+                        break
+                    log(f"Stream: silêncio (ciclo {silent_turns}), continuando a ouvir.")
+                    continue
+                self._silent_turns = 0
 
                 self.on_state("transcribing")
                 text = self.stt.transcribe(result.wav_bytes)
@@ -717,15 +889,65 @@ class StreamingConversation:
                     break
 
                 self.on_state("thinking")
+                tts_on = bool(self.cfg.get("tts", {}).get("enabled"))
+                speaker = StreamingSpeaker(self.cfg) if tts_on else None
+                started_speaking = {"v": False}
+                sent_buf: list[str] = []
+
+                min_chunk = int(self.cfg.get("stream", {}).get("tts_min_chunk_chars", 24))
+
+                def _flush_sentence(force: bool = False):
+                    if not speaker or not speaker.enabled:
+                        return
+                    s = "".join(sent_buf)
+                    if not s:
+                        return
+                    cut = find_sentence_cut(s)
+                    if cut >= min_chunk or (force and s.strip()):
+                        if force and cut < 0:
+                            chunk, rest = s, ""
+                        else:
+                            chunk, rest = s[:cut], s[cut:]
+                        sent_buf.clear()
+                        if rest:
+                            sent_buf.append(rest)
+                        if not started_speaking["v"]:
+                            self.on_state("speaking")
+                            started_speaking["v"] = True
+                        try:
+                            speaker.feed(chunk)
+                        except Exception as e:
+                            log(f"Stream: speaker.feed falhou: {e}")
+
+                def _on_token(tok: str):
+                    sent_buf.append(tok)
+                    _flush_sentence(False)
+
                 try:
                     history = self.history if self.keep_context else []
-                    answer = ask_llm(text, self.cfg, history=history)
+                    answer = ask_llm(
+                        text, self.cfg, history=history,
+                        on_token=_on_token if tts_on else None,
+                    )
                 except Exception as e:
                     log(f"Stream: LLM erro: {e}")
                     self.on_state("error")
                     self.on_assistant(f"[erro LLM: {e}]")
+                    if speaker: speaker.close()
                     _t.sleep(1.0)
                     continue
+
+                # flush do resto e fecha o speaker
+                speaker_failed = False
+                if speaker and speaker.enabled:
+                    try:
+                        _flush_sentence(True)
+                        speaker.close()
+                    except Exception as e:
+                        log(f"Stream: StreamingSpeaker falhou ao fechar: {e}")
+                        speaker_failed = True
+                elif speaker and not speaker.enabled:
+                    speaker_failed = True
 
                 log(f"Stream assistant: {answer}")
                 self.on_assistant(answer)
@@ -737,9 +959,13 @@ class StreamingConversation:
                     if len(self.history) > self.max_history * 2:
                         self.history = self.history[-self.max_history * 2:]
 
-                if self.cfg.get("tts", {}).get("enabled"):
+                # Fallback: se o streaming TTS não falou nada, usa speak() legado
+                if tts_on and not started_speaking["v"] and answer:
                     self.on_state("speaking")
-                    speak(answer, self.cfg)
+                    try:
+                        speak(answer, self.cfg)
+                    except Exception as e:
+                        log(f"Stream: fallback speak() falhou: {e}")
 
                 if self._should_stop():
                     break

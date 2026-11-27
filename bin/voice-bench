@@ -1,0 +1,188 @@
+#!/home/juan/Homelab/jarvis/.venv/bin/python
+"""
+voice-bench: mede latência real do pipeline hands-free.
+
+Para cada turno:
+  t0 = fim da fala (VAD finalizou)
+  t_stt = transcrição concluída
+  t_llm_ttft = primeiro token do LLM
+  t_first_audio = primeiro feed() no Piper (áudio começa a sair)
+  t_done = resposta completa falada
+
+Imprime tabela e p50/p95 no fim.
+
+Uso:
+  ./bin/voice-bench               # 10 turnos
+  ./bin/voice-bench 5             # N turnos
+"""
+from __future__ import annotations
+
+import signal
+import statistics
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from voice_core import (  # noqa: E402
+    Recorder, StreamingSpeaker, Transcriber, ask_llm, find_sentence_cut, load_config, log,
+)
+
+
+def main() -> int:
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+    cfg = load_config()
+    print(f"\n=== voice-bench: {n} turnos ===")
+    print("Carregando STT…", flush=True)
+    stt = Transcriber(cfg)
+    rec = Recorder(cfg)
+    stop_flag = Path("/tmp/voice-bench.stop")
+    stop_flag.unlink(missing_ok=True)
+
+    stop_ev = threading.Event()
+
+    def on_sigint(*_):
+        print("\n[ctrl+c] parando…", flush=True)
+        stop_ev.set()
+        stop_flag.touch()
+
+    signal.signal(signal.SIGINT, on_sigint)
+    signal.signal(signal.SIGTERM, on_sigint)
+
+    results: list[dict] = []
+    history: list[dict] = []
+
+    try:
+        for i in range(1, n + 1):
+            if stop_ev.is_set():
+                break
+            print(f"\n--- turno {i}/{n}: fale ---", flush=True)
+
+            # grava com VAD
+            result = rec.record_vad(stop_flag_path=stop_flag)
+            t0 = time.monotonic()
+            if not result.wav_bytes or result.duration_s < 0.3:
+                print("  (sem fala, pulando)")
+                continue
+
+            # STT
+            text = stt.transcribe(result.wav_bytes)
+            t_stt = time.monotonic()
+            if not text:
+                print("  (STT vazio, pulando)")
+                continue
+            print(f"  👤 {text}")
+
+            # LLM streaming + TTS streaming, mede TTFT e primeiro feed
+            tts_on = bool(cfg.get("tts", {}).get("enabled"))
+            speaker = StreamingSpeaker(cfg) if tts_on else None
+            first_token_at: dict[str, float | None] = {"t": None}
+            first_feed_at: dict[str, float | None] = {"t": None}
+            sent_buf: list[str] = []
+
+            min_chunk = int(cfg.get("stream", {}).get("tts_min_chunk_chars", 24))
+
+            def flush(force=False):
+                if not speaker or not speaker.enabled:
+                    return
+                s = "".join(sent_buf)
+                if not s:
+                    return
+                cut = find_sentence_cut(s)
+                if cut >= min_chunk or (force and s.strip()):
+                    chunk = s if (force and cut < 0) else s[:cut]
+                    rest = "" if (force and cut < 0) else s[cut:]
+                    sent_buf.clear()
+                    if rest:
+                        sent_buf.append(rest)
+                    if first_feed_at["t"] is None:
+                        first_feed_at["t"] = time.monotonic()
+                    try:
+                        speaker.feed(chunk)
+                    except Exception as e:
+                        log(f"bench feed falhou: {e}")
+
+            def on_tok(tok: str):
+                if first_token_at["t"] is None:
+                    first_token_at["t"] = time.monotonic()
+                sent_buf.append(tok)
+                flush(False)
+
+            try:
+                answer = ask_llm(text, cfg, history=history, on_token=on_tok if tts_on else None)
+            except Exception as e:
+                print(f"  ❌ LLM erro: {e}")
+                if speaker:
+                    try: speaker.close()
+                    except Exception: pass
+                continue
+
+            if speaker and speaker.enabled:
+                try:
+                    flush(True)
+                    speaker.close()
+                except Exception as e:
+                    log(f"bench close falhou: {e}")
+            t_done = time.monotonic()
+
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": answer})
+
+            row = {
+                "turn": i,
+                "user": text[:60],
+                "stt_s": t_stt - t0,
+                "ttft_s": (first_token_at["t"] - t0) if first_token_at["t"] else None,
+                "first_audio_s": (first_feed_at["t"] - t0) if first_feed_at["t"] else None,
+                "total_s": t_done - t0,
+                "dur_user_s": result.duration_s,
+                "answer_chars": len(answer or ""),
+            }
+            results.append(row)
+            print(
+                f"  🤖 ({row['answer_chars']} chars)"
+                f"  STT={row['stt_s']:.2f}s"
+                f"  TTFT={row['ttft_s']:.2f}s" if row['ttft_s'] else "  TTFT=—"
+            )
+            fa = row["first_audio_s"]
+            fa_str = f"{fa:.2f}s" if fa is not None else "—"
+            print(f"  🔊 primeiro áudio em {fa_str} | total {row['total_s']:.2f}s")
+    finally:
+        stop_flag.unlink(missing_ok=True)
+
+    if not results:
+        print("\nsem dados.")
+        return 1
+
+    def pct(xs, p):
+        xs = sorted(x for x in xs if x is not None)
+        if not xs:
+            return None
+        k = max(0, min(len(xs) - 1, int(round((p / 100) * (len(xs) - 1)))))
+        return xs[k]
+
+    print("\n=== resumo ===")
+    print(f"turnos válidos: {len(results)}")
+    for key in ("stt_s", "ttft_s", "first_audio_s", "total_s"):
+        vals = [r[key] for r in results if r.get(key) is not None]
+        if not vals:
+            print(f"  {key}: sem dados")
+            continue
+        p50 = pct(vals, 50)
+        p95 = pct(vals, 95)
+        mean = statistics.fmean(vals)
+        print(f"  {key:>15}: p50={p50:.2f}s  p95={p95:.2f}s  mean={mean:.2f}s  (n={len(vals)})")
+
+    # alvo MVP
+    fa = [r["first_audio_s"] for r in results if r.get("first_audio_s") is not None]
+    if fa:
+        p50_fa = pct(fa, 50)
+        ok = p50_fa <= 1.6
+        print(f"\nMeta MVP (primeiro áudio p50 ≤ 1.60s): {'✅' if ok else '❌'} atual {p50_fa:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

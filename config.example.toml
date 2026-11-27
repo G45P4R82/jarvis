@@ -19,13 +19,13 @@ max_record_s = 120
 
 # -------- VAD avançado (modo streaming) --------
 # Tempo de calibração do ruído ambiente no início de cada turno
-vad_calibration_s = 0.4
+vad_calibration_s = 0.25
 # threshold = ruido_ambiente * vad_noise_margin (mais alto = menos sensível)
 vad_noise_margin = 2.5
 # Voz contínua mínima pra considerar que começou a falar (evita estalos)
 vad_min_voice_s = 0.25
 # Silêncio após voz pra parar (hangover). Menor = mais responsivo.
-vad_silence_hangover_s = 0.8
+vad_silence_hangover_s = 0.45
 # Se não detectar voz nesse tempo após calibração, aborta o turno
 vad_max_wait_voice_s = 15.0
 
