@@ -1,1 +1,1 @@
-/home/juan/Homelab/voice/bin/voice-core.py
+voice-core.py

@@ -1,4 +1,4 @@
-#!/home/juan/Homelab/voice/.venv/bin/python
+#!/home/juan/Homelab/jarvis/.venv/bin/python
 """CLI: descobre o homelab e gera inventory.suggested.yaml."""
 import sys
 from pathlib import Path

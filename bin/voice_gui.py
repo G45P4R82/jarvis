@@ -1,1 +1,1 @@
-/home/juan/Homelab/voice/bin/voice-gui
+voice-gui

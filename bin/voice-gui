@@ -1,4 +1,4 @@
-#!/home/juan/Homelab/voice/.venv/bin/python
+#!/home/juan/Homelab/jarvis/.venv/bin/python
 """
 voice-gui: painel J.A.R.V.I.S para controlar o sistema de voz.
 
